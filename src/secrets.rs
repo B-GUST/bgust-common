@@ -136,11 +136,11 @@ pub fn init_master_key(passphrase: &str, key_file: &Path) -> Result<()> {
 
     let mut salt = [0u8; SALT_LEN];
     OsRng.fill_bytes(&mut salt);
-    let mut derived = [0u8; MASTER_KEY_LEN];
+    let mut derived = Zeroizing::new([0u8; MASTER_KEY_LEN]);
     hash_passphrase(passphrase, &salt, &mut derived)?;
 
     let nonce = random_nonce();
-    let cipher = Aes256Gcm::new_from_slice(&derived)
+    let cipher = Aes256Gcm::new_from_slice(&*derived)
         .map_err(|e| anyhow!("invalid derived key: {e}"))?;
     let ct = cipher
         .encrypt(Nonce::from_slice(&nonce), master.as_slice())
@@ -162,17 +162,25 @@ pub fn init_master_key(passphrase: &str, key_file: &Path) -> Result<()> {
 
 /// Validate a passphrase against `key_file`, returning the master key bytes.
 fn derive_master_key(passphrase: &str, key_file: &Path) -> Result<Vec<u8>> {
+    // Header layout: MAGIC (5) + version (1) + salt (SALT_LEN) + m_cost (4) + t_cost (4) + p_cost (1) + nonce (NONCE_LEN).
+    const MIN_KEY_BLOB_LEN: usize = 6 + SALT_LEN + 9 + NONCE_LEN;
     let blob = fs::read(key_file)
         .with_context(|| format!("cannot read master key file {}", key_file.display()))?;
-    if blob.len() < 8 || &blob[0..5] != MAGIC {
+    if blob.len() < MIN_KEY_BLOB_LEN || &blob[0..5] != MAGIC {
         return Err(anyhow!("not a bgust master key file: {}", key_file.display()));
     }
     let mut offset = 6usize;
     let salt: &[u8] = &blob[offset..offset + SALT_LEN];
     offset += SALT_LEN;
-    let m_cost = u32::from_le_bytes(blob[offset..offset + 4].try_into().unwrap());
+    let m_cost_bytes: [u8; 4] = blob[offset..offset + 4]
+        .try_into()
+        .map_err(|_| anyhow!("truncated m_cost in master key file"))?;
+    let m_cost = u32::from_le_bytes(m_cost_bytes);
     offset += 4;
-    let t_cost = u32::from_le_bytes(blob[offset..offset + 4].try_into().unwrap());
+    let t_cost_bytes: [u8; 4] = blob[offset..offset + 4]
+        .try_into()
+        .map_err(|_| anyhow!("truncated t_cost in master key file"))?;
+    let t_cost = u32::from_le_bytes(t_cost_bytes);
     offset += 4;
     let p_cost = blob[offset] as u32;
     offset += 1;
@@ -180,15 +188,15 @@ fn derive_master_key(passphrase: &str, key_file: &Path) -> Result<Vec<u8>> {
     offset += NONCE_LEN;
     let ct = &blob[offset..];
 
-    let mut derived = [0u8; MASTER_KEY_LEN];
+    let mut derived = Zeroizing::new([0u8; MASTER_KEY_LEN]);
     let params = argon2::Params::new(m_cost, t_cost, p_cost, Some(MASTER_KEY_LEN))
         .map_err(|e| anyhow!("invalid argon2 params: {e}"))?;
     let argon = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     argon
-        .hash_password_into(passphrase.as_bytes(), salt, &mut derived)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut *derived)
         .map_err(|e| anyhow!("argon2 failed: {e}"))?;
 
-    let cipher = Aes256Gcm::new_from_slice(&derived)
+    let cipher = Aes256Gcm::new_from_slice(&*derived)
         .map_err(|e| anyhow!("invalid derived key: {e}"))?;
     cipher
         .decrypt(Nonce::from_slice(nonce), ct)
@@ -248,12 +256,30 @@ pub fn read_encrypted_blob(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, data)?;
-    let mut perms = fs::metadata(path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(path, perms)?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        let mut perms = file.metadata()?.permissions();
+        if perms.mode() & 0o777 != 0o600 {
+            perms.set_mode(0o600);
+            fs::set_permissions(path, perms)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)?;
+        Ok(())
+    }
 }
 
 fn random_nonce() -> [u8; NONCE_LEN] {
@@ -351,5 +377,37 @@ mod tests {
         let hex = bytes_to_hex(&key);
         let decoded = hex_to_bytes(&hex).unwrap();
         assert_eq!(decoded, key);
+    }
+
+    #[test]
+    fn truncated_master_key_blobs_rejected_without_panic() {
+        let dir = std::env::temp_dir().join(format!("bgust-secrets-trunc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for len in [0usize, 5, 8, 20, 42] {
+            let mut blob = vec![0u8; len];
+            if len >= MAGIC.len() {
+                blob[..MAGIC.len()].copy_from_slice(MAGIC);
+            }
+            let p = dir.join(format!("trunc_{len}.enc"));
+            fs::write(&p, &blob).unwrap();
+            assert!(
+                SecretsManager::unlock("any", &p).is_err(),
+                "blob of length {len} must return Err without panicking"
+            );
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_enforces_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bgust-secrets-perm-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.bin");
+        write_private(&target, b"top-secret").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        fs::remove_dir_all(&dir).ok();
     }
 }
