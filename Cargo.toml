@@ -2,7 +2,16 @@
 name = "bgust-common"
 version = "0.2.0"
 edition = "2021"
-description = "Shared types, auth middleware, config helpers, and telemetry for bgustecosystem microservices"
+
+description = "Shared domain types, JWT auth middleware, config helpers, and OpenTelemetry tracing for B-GUST Ecosystem microservices"
+license = "Apache-2.0"
+repository = "https://github.com/B-GUST/bgust-common"
+homepage = "https://bgustops.com/portfolio"
+documentation = "https://bgustops.com/docs"
+readme = "README.md"
+keywords = ["bgust", "microservices", "axum", "auth", "telemetry"]
+categories = ["web-programming", "authentication"]
+exclude = [".GCC/", ".aiyoucli/", ".env*", "target/", "models/", "*.bssm", "*.gguf", "*.safetensors"]
 
 [dependencies]
 axum = "0.7"
